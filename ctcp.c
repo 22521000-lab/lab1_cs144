@@ -16,7 +16,23 @@
 #include "ctcp_sys.h"
 #include "ctcp_utils.h"
 
-#define MAX_RETRANSMIT 5
+#define MAX_RETRANSMIT 5            /* Gui lai goi tin toi da 5 lan */
+#define MAX_SEGMENT_LIFE_TIME 2000  /* 2s */
+
+
+
+/**
+ * Vi sliding window can quan li nhieu segment cung luc, nen moi segment can co bo quan li time va cac trang thai rieng
+ * Them cac truong thoi gian va quan li trang thai rieng cho moi segment
+ */
+typedef struct ctcp_segment_node {
+  bool ack_waitting;                 /* segment do co cho ack khong */
+  uint32_t last_time_send;           /* time gui segment, bat dau tinh timeout */
+  uint32_t segment_rt_timeout;       /* timeout rieng cua moi segment dung cho qua trinh cap nhat timeout sau retransmit */
+  uint16_t retransmit_count;         /* bien dem so lan retransmit cho moi segment */      
+  uint16_t type;                     /* 0 data, 1 FIN, 2 ACK, 3 ACK + FIN */
+  ctcp_segment_t segment;
+}ctcp_segment_node_t;
 
 /**
  * Connection state.
@@ -32,44 +48,39 @@ struct ctcp_state {
 
   conn_t *conn;             /* Connection object -- needed in order to figure
                                out destination when sending */
-  linked_list_t *segments;  /* Linked list of segments sent to this connection.
-                               It may be useful to have multiple linked lists
-                               for unacknowledged segments, segments that
-                               haven't been sent, etc. Lab 1 uses the
-                               stop-and-wait protocol and therefore does not
-                               necessarily need a linked list. You may remove
-                               this if this is the case for you */
+  linked_list_t *ll_window_tx;  /* Linked list of segments gui (sliding wwindow gui) */
+  linked_list_t *ll_window_rx;  /* Linked list of segments nhan */
 
   /* FIXME: Add other needed fields. */
 
   /*state cua segment gui*/
   uint32_t tx_seqno;            /* so thu tu sequence gui tiep theo */
-  uint32_t tx_ackno;            /* so thu tu sequence cua goi ack tra lai*/
-  size_t unacked_len;        /* kich thuoc du lieu chua duoc ack */
+  uint32_t tx_ackno;            /* so cumulative ack xac nhan du lieu cho ben gui */
+  size_t unacked_len;           /* kich thuoc du lieu chua duoc ack */
 
   /*state cua segment nhan*/
   uint32_t rx_seqno;            /* so thu tu sequence da nhan */
-  uint32_t rx_ackno;            /* ack nhan duoc tu ben gui*/
-  uint32_t last_ackno;       /* ack cuoi cung nhan duoc */
+  uint32_t rx_ackno;            /* so cumulative ack nhan duoc */
+  uint32_t last_ackno;          /* ack cuoi cung nhan duoc */
 
   /*window size*/
-  uint16_t recv_window;        /* kich thuoc cua receive window */
-  uint16_t send_window;        /* kich thuoc cua send window */
+  uint16_t recv_window;         /* kich thuoc cua receive window */
+  uint16_t send_window;         /* kich thuoc cua send window */
 
   /*cac trang thai can xu li*/
-  bool ack_waitting;         /* co nhan duoc ack chua */
-  bool eof_sent;             /* EOF segment da duoc gui */
-  bool fin_sent;             /* FIN segment da duoc gui */
-  bool fin_received;         /* FIN segment da duoc nhan */
+  bool eof_sent;                /* EOF segment da duoc gui */
+  bool fin_sent;                /* FIN segment da duoc gui */
+  bool fin_received;            /* FIN segment da duoc nhan */
 
   /*Dem thoi gian timeout*/
-  uint32_t timer;            /* Timer cho ham ctcp_timer */
-  uint32_t rt_timeout;        /* Retransmission timeout */
-  uint32_t last_time_send;     /*time gui goi tin bat dau tinh timeout*/
+  uint32_t timer;               /* timer goi ham ctcp_timer duoc cfg san */
+  uint32_t rt_timeout;          /* default retransmission timeout */
 
-  size_t space_available;   /*STDOUT con du cho trong cho output khong*/
+  size_t space_available;       /*STDOUT con du cho trong cho output khong*/
 
-  bool waiting_close;       /*client timeout to close*/
+  bool waiting_close;           /*client -> state time_wait to close connection */
+  u_int16_t count_timedown; /* conut to teardown*/
+
 };
 
 /**
@@ -81,21 +92,183 @@ static ctcp_state_t *state_list;
 /* FIXME: Feel free to add as many helper functions as needed. Don't repeat
           code! Helper functions make the code clearer and cleaner. */
 
+/**
+ * In thong tin ve ket noi
+ */
+void debug_printf_infor_state(ctcp_state_t *state) {
+  fprintf(stderr, "[********** INFORMATION CONNECTION STATE **********]\n");
+  fprintf(stderr, "Max size of segment %d\n", MAX_SEG_DATA_SIZE);
+  fprintf(stderr, "Size of sliding window %d\n", state->recv_window);
+  fprintf(stderr, "Time to call ctcp_timer %d\n", state->timer);
+  fprintf(stderr, "first timeout default %d\n", state->rt_timeout);
+  fprintf(stderr, "[********** ============================= *********]\n");
+}
 
 /**
  * in thong tin ca truong cua segment */          
-void debug_printf_infor_segment(ctcp_segment_t * segment) {
-  fprintf(stderr, "seq=%u\n", ntohl(segment->seqno));
-  fprintf(stderr, "ack=%u\n", ntohl(segment->ackno));
-  fprintf(stderr, "len=%u\n", ntohs(segment->len));
-  fprintf(stderr, "flags=%02x\n", segment->flags);
-  fprintf(stderr, "window=%u\n", ntohs(segment->window));
-  fprintf(stderr, "cksum=%04x\n", segment->cksum);
+void debug_printf_infor_segment(ctcp_segment_node_t * segment_node) {
+  fprintf(stderr, "[********** SEGMENT **********]\n");
+  fprintf(stderr, "seq=%u\n", ntohl(segment_node->segment.seqno));
+  fprintf(stderr, "ack=%u\n", ntohl(segment_node->segment.ackno));
+  fprintf(stderr, "len=%u\n", ntohs(segment_node->segment.len));
+  fprintf(stderr, "flags=%02x\n", ntohl(segment_node->segment.flags));
+  fprintf(stderr, "window=%u\n", ntohs(segment_node->segment.window));
+  fprintf(stderr, "cksum=%04x\n", segment_node->segment.cksum);
+  fprintf(stderr, "[ Retransmit control....]\n");
+  fprintf(stderr, "timeout segment=%u\n", segment_node->segment_rt_timeout);
+  fprintf(stderr, "time send=%u\n", segment_node->last_time_send);
+  fprintf(stderr, "retransmit count =%u\n", segment_node->retransmit_count);
+  fprintf(stderr, "[**********   END   **********]\n");
+}
+
+/**
+ * Gui segment trong linklist theo sliding wwindow
+ */
+void ctcp_transmit_segment(ctcp_state_t *state) {
+  int bytes_sent = 0;
+
+  /* danh sach trong return */
+  if (ll_length(state->ll_window_tx) == 0)   
+      return;
+
+
+  ll_node_t *current_node = ll_front(state->ll_window_tx);    /* lay segment dau tien trong danh sach */
+  uint16_t last_byte_window = 0;                              /* byte cuoi cung ben phai cua so co the gui */
+
+  /*    |           window size 3000            |     */
+  /*....|seq 100---------------------seq 2800...| byte 3100 */
+  /*..................................len 300 byte..........*/
+
+  if (current_node == NULL)
+      return;
+  while (current_node != NULL)  /* duyet cac segment trong ll*/
+  {
+      ctcp_segment_node_t *segment_node = (ctcp_segment_node_t*)current_node->object; /* lay segment_node trong danh sach ra */
+
+      last_byte_window = state->last_ackno + state->send_window; /* tinh byte cuoi cung co the gui cua cua so*/
+
+      /* tinh byte cuoi cung cua segment do */
+      uint16_t right_byte_segment = ntohl(segment_node->segment.seqno) + (ntohs(segment_node->segment.len)- sizeof(ctcp_segment_t));
+
+
+      if (right_byte_segment > last_byte_window) /* segment tran cua so return */
+            return;
+
+      /* cac segment trong sliding window*/
+      if (segment_node->retransmit_count == 0) {  /* segment chua gui lan nao */
+
+        /* Data segment */
+        if (segment_node->type == 0) {   
+          segment_node->segment.ackno = htonl(state->tx_ackno);       /* cap nhat lai ackno vi gui nhan 2 chieu */
+          segment_node->segment.cksum = cksum(&segment_node->segment, ntohs(segment_node->segment.len)); /*tinh checksum*/
+
+          /* gui segment */
+          bytes_sent = conn_send(state->conn, &segment_node->segment, ntohs(segment_node->segment.len));
+          
+          
+          if (bytes_sent > 0) {  
+            fprintf(stderr, "[DEBUG] SEGMENT DATA SENT *******\n");                                          /* conn_send() khong loi */
+            segment_node->retransmit_count = 1;                            /* cap nhat so lan gui len 1 */
+            state->unacked_len += bytes_sent - sizeof(ctcp_segment_t);     /* tinh so bytes chua ack*/
+            segment_node->ack_waitting = true;                             /* cap nhat trang thai segment dang cho ack*/
+            segment_node->last_time_send = current_time();                 /*bat dau tinh thoi gian timeout cho segment */
+            debug_printf_infor_segment(segment_node);            /* in thong tin segment */
+          }
+          else {  /*Error sending segment*/   
+            fprintf(stderr, "[DEBUG] Can't send segment\n");
+          }
+        }
+
+        /* FIN segment */
+        else if (segment_node->type == 1){
+          segment_node->segment.ackno = htonl(state->tx_ackno);        /* cap nhat lai ackno vi gui nhan 2 chieu */
+          segment_node->segment.cksum = cksum(&segment_node->segment, ntohs(segment_node->segment.len));
+
+          /* gui FIN segment */
+          bytes_sent = conn_send(state->conn, &segment_node->segment, ntohs(segment_node->segment.len));
+          
+          if (bytes_sent > 0) {       
+            fprintf(stderr, "[DEBUG] SEGMENT FIN SENT *******\n");                                 /* conn_send() khong loi */
+            segment_node->retransmit_count =1;                        /* cap nhat so lan gui len 1 */
+            state->fin_sent = true;                                   /* cap nhat trang thai ket noi da gui FIN*/
+            state->unacked_len += 1;                                  /* them 1 cho segment FIN chua ACK*/
+            segment_node->ack_waitting = true;                        /* cap nhat trang thai segment dang cho ack*/
+            segment_node->last_time_send = current_time();            /*bat dau tinh thoi gian timeout cho goi tin*/
+            debug_printf_infor_segment(segment_node);       /* in thong tin segment */
+          }
+        }
+
+        /* FIN + ACK piggyback segment*/
+        /* ACK se khong giu segment trong sliding window*/
+        /* nhung piggyback segment co FIn nen van tinh 1 seqno*/
+        else {
+          segment_node->segment.ackno = htonl(state->tx_ackno);        /*gan cACK can tra ve cho ben gui*/
+          segment_node->segment.cksum = cksum(&segment_node->segment, ntohs(segment_node->segment.len));
+
+          /* gui segment */
+          bytes_sent = conn_send(state->conn, &segment_node->segment, ntohs(segment_node->segment.len));
+          if (bytes_sent > 0) {     
+            /* xu li nhu FIN */
+            fprintf(stderr, "[DEBUG] SEGMENT FIN + ACK SENT *******\n"); 
+            state->fin_sent = true;
+            state->unacked_len += bytes_sent - sizeof(ctcp_segment_t);
+            segment_node->retransmit_count = 1;
+            segment_node->ack_waitting = true;
+            segment_node->last_time_send = current_time();         /*bat dau tinh thoi gian timeout cho goi tin*/
+            debug_printf_infor_segment(segment_node);
+          }
+      }
+      }
+
+      /* goi tin drop, mat ack, timeout gui lai, dem so lan retransmit*/
+      else {
+
+        /* segment o trang thai cho ack  va qua timeout hien tai*/
+        if (current_time() - segment_node->last_time_send > segment_node->segment_rt_timeout && segment_node->ack_waitting == true)
+        {
+          fprintf(stderr, "retransmit segment send\n");
+
+          if (segment_node->retransmit_count < MAX_RETRANSMIT) {                       /* chua qua gioi han gui lai */
+            segment_node->segment.ackno = htonl(state->tx_ackno);    
+            segment_node->segment.cksum = 0;
+            segment_node->segment.cksum = cksum(&segment_node->segment, ntohs(segment_node->segment.len));
+            conn_send (state->conn, &segment_node->segment, ntohs(segment_node->segment.len));    /* gui lai segment*/
+
+            fprintf(stderr, "[DEBUG] SEGMENT RETRANSMIT *******\n"); 
+            segment_node->retransmit_count++;                                                     /* tang so lan gui lai*/
+            segment_node->segment_rt_timeout = segment_node->segment_rt_timeout * 2;              /* tinh timeout moi cho segment*/
+            segment_node->last_time_send = current_time();                                        /* dat lai thoi gian gui goi tin*/
+            debug_printf_infor_segment(segment_node);
+          }
+          else {                                                                       /* qua so lan gui lai huy ket noi */
+            fprintf(stderr, "[DEBUG] Retransmission limit reached, destroying connection\n");
+            ctcp_destroy(state);
+            return;
+          }
+          
+        }   
+      }
+      current_node = current_node->next;
+  }
+
+}
+void ctcp_transmit_ack(ctcp_state_t *state) {
+  ctcp_segment_node_t *segment_node;
+  segment_node = calloc(1, sizeof(ctcp_segment_node_t));
+  segment_node->segment.seqno = htonl(state->tx_seqno);
+  segment_node->segment.ackno = htonl(state->tx_ackno);
+  segment_node->segment.len = htons(sizeof(ctcp_segment_t));
+  segment_node->segment.flags = htonl(ACK); 
+  segment_node->segment.window = htons(state->recv_window);
+  segment_node->segment.cksum = 0;
+  segment_node->segment.cksum = cksum(&segment_node->segment, ntohs(segment_node->segment.len));
+  segment_node->type = 2;
+  conn_send (state->conn, &segment_node->segment, ntohs(segment_node->segment.len));
+  fprintf(stderr, "[DEBUG] SEGMENT ACK SENT*******\n"); 
+  debug_printf_infor_segment(segment_node);
 }
 
           
-
-
 ctcp_state_t *ctcp_init(conn_t *conn, ctcp_config_t *cfg) {
   /* Connection could not be established. */
   if (conn == NULL) {
@@ -115,30 +288,35 @@ ctcp_state_t *ctcp_init(conn_t *conn, ctcp_config_t *cfg) {
   state->conn = conn;
   /* FIXME: Do any other initialization here. */
 
-  state->segments = ll_create(); /*Tao danh sach luu tru cac segment*/
+  state->ll_window_tx = ll_create();     /* Tao danh sach luu tru cac segment gui (sliding window gui) */
+  state->ll_window_rx = ll_create();     /* Tao danh sach luu tru cac segment nhan cho dui len STDOUT */
 
-  /*Khoi tao cac truong */
-  state->tx_seqno = 1; /*theo de thi stt cac sequence bat dau bang 1*/
+
+  /* Khoi tao cac truong */
+  state->tx_seqno = 1;                   /* theo de thi stt cac sequence bat dau bang 1 */
   state->rx_seqno = 1;
   state->tx_ackno = 1;
   state->rx_ackno = 1;
   state->last_ackno = 1;
   state->unacked_len = 0; 
 
+  /* cac truong khoi tao theo cfg */
   state->recv_window = cfg->recv_window;
   state->send_window = cfg->send_window;
   state->timer = cfg->timer;
   state->rt_timeout = cfg->rt_timeout;
-  state->last_time_send = 0;
 
-  state->ack_waitting = false;
+  /* cac trang thai */
   state->eof_sent = false;
   state->fin_sent = false;
   state->fin_received = false;
-  state->space_available = 0;
 
+  state->space_available = 0;
   state->waiting_close = false;
-  
+  state->count_timedown = 0;
+
+  /*in vai information*/
+  debug_printf_infor_state(state);
   return state;
 }
 
@@ -152,6 +330,27 @@ void ctcp_destroy(ctcp_state_t *state) {
 
   /* FIXME: Do any other cleanup here. */
 
+  unsigned int len, i;
+
+	/* Free linklist segment gui */
+	len = ll_length(state->ll_window_tx);
+	for (i = 0; i < len; i++){
+		ll_node_t* node = ll_front(state->ll_window_tx);
+		free(node->object);
+		ll_remove(state->ll_window_tx, node);
+	}
+	ll_destroy(state->ll_window_tx);
+
+	/* Free linklist segmen nhan */
+	len = ll_length(state->ll_window_rx);
+	for (i = 0; i < len; i++){
+		ll_node_t* node = ll_front(state->ll_window_rx);
+		free(node->object);
+		ll_remove(state->ll_window_rx, node);
+	}
+	ll_destroy(state->ll_window_rx);
+
+
   free(state);
   end_client();
 }
@@ -159,116 +358,90 @@ void ctcp_destroy(ctcp_state_t *state) {
 void ctcp_read(ctcp_state_t *state) {
   /* FIXME */
 
-  /*Ham se duoc tu dong goi khi co du lieu o STDIN*/
-  /*ack_waitting ddang wait ack khong gui segment moi*/
-  if (state->ack_waitting) {
-  fprintf(stderr, "[DEBUG] Waiting for ACK, cannot send new data\n");
-  return;
-  }
+  /* Ham se duoc tu dong goi khi co du lieu tu STDIN */
+  /* Dong cac byte du lieu thanh cac segment */
+  /* Luu cac segment vao link list va gui khi window size con trong */
+  int bytes_read = 0;
+  char buffer[MAX_SEG_DATA_SIZE];
 
-  /*Da nhan EOF va gui FIN khong gui du lieu moi*/
+
+  /* Da nhan EOF va gui FIN khong gui du lieu moi */
   if (state->fin_sent) {
     fprintf(stderr, "[DEBUG] FIN already sent, cannot send new data\n");
     return;
   }
-  /*Read data tu stdin vao buffer*/
-  char buffer[MAX_SEG_DATA_SIZE];
-  int bytes_read = conn_input(state->conn, buffer, MAX_SEG_DATA_SIZE);
-  int bytes_sent = 0;
 
-  /*Create a segment.*/
-  ctcp_segment_t *segment;
-  if (bytes_read > 0) {     /*co du lieu tu STDIN */
-    /*data segment*/
+  /* Create a segment node */ 
+  ctcp_segment_node_t *segment_node; 
+  
+  while ((bytes_read = conn_input(state->conn, buffer, MAX_SEG_DATA_SIZE)) > 0) {/* Doc du lieu tu STDIN */
     fprintf(stderr, "[DEBUG] STDIN have data\n");
-    segment = calloc(1, sizeof(ctcp_segment_t) + bytes_read);
-    segment->seqno = htonl(state->tx_seqno);
-    segment->ackno = htonl(state->tx_ackno);
-    segment->len = htons((uint16_t)(sizeof(ctcp_segment_t) + bytes_read));
-    segment->flags = htonl(ACK); 
-    segment->window = htons(state->recv_window);
-    memcpy(segment->data, buffer, bytes_read);
-    segment->cksum = 0;
-    segment->cksum = cksum(segment, ntohs(segment->len));
 
-    debug_printf_infor_segment(segment);
-    fprintf(stderr, "timeout: %u\n", state->rt_timeout);
+    /* data segment */
+    segment_node = calloc(1, sizeof(ctcp_segment_node_t) + bytes_read);
+    segment_node->segment.seqno = htonl(state->tx_seqno);
+    segment_node->segment.len = htons((uint16_t)(sizeof(ctcp_segment_t) + bytes_read));
+    segment_node->segment.flags = htonl(ACK);                /* data segment cung phai dung co ACK khong FAIL tesstcase -.- */
+    segment_node->segment.window = htons(state->recv_window);
+    memcpy(segment_node->segment.data, buffer, bytes_read);
+    segment_node->segment.cksum = 0;
 
-    /*Storage the segment vao linklist segment*/
-    ll_add(state->segments, segment);
+    /*config control segment*/
+    segment_node->type = 0;                                  /*data segment*/
+    segment_node->ack_waitting = false;                      /* chua send nen van set la false*/
+    segment_node->retransmit_count = 0;                      /* segment se duoc gui lan dau */
+    segment_node->segment_rt_timeout = state->rt_timeout;    /* default timeout lan dau cho segment */
 
-    /*Send the segment*/
-    bytes_sent = conn_send(state->conn, segment, sizeof(ctcp_segment_t) + bytes_read);
-    /*Gui bytes_sent byte*/
-    if (bytes_sent > 0) {     
-        fprintf(stderr, "[DEBUG] Data segment sent\n");
-        state->tx_seqno += bytes_sent - sizeof(ctcp_segment_t);
-        state->unacked_len = bytes_sent - sizeof(ctcp_segment_t);
-       state->ack_waitting = true;                         /*doi ACK*/
-       state->last_time_send = current_time();             /*bat dau tinh thoi gian timeout cho goi tin*/
-    }
-    else {
-      /*Error sending segment*/
-      fprintf(stderr, "[DEBUG] Can't send segment\n");
-    }
+    /* Storage the segment vao linklist segment */
+    ll_add(state->ll_window_tx, segment_node);
+    state->tx_seqno += bytes_read;                            /* tang seqno theo so bytes du lieu gui */
   }
-  else if (bytes_read == -1) {   /*Doc duoc EOF tu STDIN*/
+  if (bytes_read == -1) {   /* Doc duoc EOF tu STDIN */
     fprintf(stderr, "[DEBUG] STDIN EOF received\n");
     
-    /*Create FIN segment*/
-    segment = calloc(1, sizeof(ctcp_segment_t));
-    segment->seqno = htonl(state->tx_seqno);
-    segment->ackno = htonl(state->tx_ackno);
-    segment->len = htons(sizeof(ctcp_segment_t));
-    if (state->fin_received)
-      segment->flags = htonl(FIN | ACK);
-    else
-      segment->flags = htonl(FIN);
-    segment->window = htons(state->recv_window);
-    segment->cksum = 0;
-    segment->cksum = cksum(segment, ntohs(segment->len));
+    /* Create FIN segment */
+    segment_node = calloc(1, sizeof(ctcp_segment_node_t));
+    segment_node->segment.seqno = htonl(state->tx_seqno);
+    segment_node->segment.len = htons(sizeof(ctcp_segment_t));
+    segment_node->segment.flags = htonl(FIN);
+    segment_node->segment.window = htons(state->recv_window);
+    segment_node->segment.cksum = 0;
 
-    debug_printf_infor_segment(segment);
+    /* config control FIN segment */
+    segment_node->type = 1;                                   /* FIN segment*/  
+    segment_node->ack_waitting = false;                       /* chua send nen van set la false*/
+    segment_node->retransmit_count = 0;                       /* FIN segment se duoc gui lan dau */
+    segment_node->segment_rt_timeout = state->rt_timeout;     /* default timeout lan dau cho FIN segment */
 
-    /*Storage the segment vao linklist segment*/
-    ll_add(state->segments, segment);
-    /*Send the segment*/
-    bytes_sent = conn_send(state->conn, segment, sizeof(ctcp_segment_t));
-
-    /*Gui FIN segment thanh cong*/
-    if (bytes_sent > 0) {
-        fprintf(stderr, "[DEBUG] FIN segment sent\n");
-        state->fin_sent = true;                        /*Set trang thai la da gui FIN*/
-        state->tx_seqno += 1;
-        state->unacked_len = 1;
-        state->ack_waitting = true;                     /*doi ACK*/  
-        state->last_time_send = current_time();         /*bat dau tinh thoi gian timeout cho goi tin*/
-    }
-    else {
-      /*Error sending segment*/
-      fprintf(stderr, "[DEBUG] Can't send segment\n");
-    }
+    /* Storage the segment vao linklist segment */
+    ll_add(state->ll_window_tx, segment_node);
+    state->tx_seqno += 1;                                      /* tang seqno len 1*/
   }
-  else {  /*loi khong doc duoc du lieu tu STDIN*/
-    /*No data to read*/
+  else {  /* loi khong doc duoc du lieu tu STDIN */
+    /* No data to read */
     fprintf(stderr, "[DEBUG] No input to read\n");
   }
+  ctcp_transmit_segment(state);                                 /* Goi ham gui cac segment theo sliding window*/
 }
 
 void ctcp_receive(ctcp_state_t *state, ctcp_segment_t *segment, size_t len) {
   /*Ham se tu dong goi khi co segment toi*/
+  
   /* FIXME */
   if (state == NULL || segment == NULL) {
     return;
   }
 
+  fprintf(stderr, "[DEBUG] Received segment =============================\n");
+
   /*Xu li truncated segment*/
   if (ntohs(segment->len) > len) {  /*Kich thuoc thuc te nhan duoc < kich thuoc khai bao trong header*/
+    fprintf(stderr, "[DEBUG] Truncated segment [.........] Drop\n");
     free(segment);
     return;                         /*drop goi tin*/        
   }
 
-  /*luu lai cac truong theo hosst cho de sai*/
+  /* luu lai cac truong theo host byte cho de sai */
   ctcp_segment_t *segment_received = segment;
   uint16_t len_received = ntohs(segment_received->len);
   uint32_t seqno_received = ntohl(segment_received->seqno);
@@ -287,210 +460,238 @@ void ctcp_receive(ctcp_state_t *state, ctcp_segment_t *segment, size_t len) {
     return;                                                        /*drop goi tin neu khong trung checksum*/
   } 
   else {
+
     /*checksum ok*/
     fprintf(stderr, "[DEBUG] Checksum ok\n");
     /*Type of segment*/
     fprintf(stderr, "[DEBUG] flags received little-endian: %x\n", flags_received);
 
+    /*FIN handle teardown */
+      if (state->waiting_close) {
+        state->count_timedown = 0;
+      }
+
+      /* -> FIN*/
+      /*<- FIN + ACK*/
+      /*-> ACK -> teardown server*/
     /*Xu li goi tin nhan duoc la piggybacked ACK + FIN*/
     if ((flags_received & (ACK | FIN)) == (ACK | FIN)) {
       fprintf(stderr, "[DEBUG] Received piggybacked ACK + FIN\n");
 
-      /*Xu li ACK*/
-      if (ackno_received > state->last_ackno) {                     /*ackno nhan duoc > ack cuoi cung nhan duoc truoc do*/          
-        state->unacked_len -= (ackno_received - state->last_ackno); /*tinh lai kich thuoc goi tin chua ACK*/
-        state->last_ackno = ackno_received;                         /*cap nhat ack cuoi cung nhan duoc*/
-        if (state->tx_seqno == state->last_ackno) {                 /*tat ca byte da gui deu duoc ack*/
-          state->rx_ackno = state->last_ackno; 
-          state->ack_waitting = false;                              /*ket thuc qua trinh wait ACK va co the gui segment moi*/
-        }
+      /* dang time_wait ma nhan ACK + FIN -> mat ACK*/
+      /* gui lai ACK dat lai time teardown */
+      if (state->waiting_close) {
+        state->count_timedown = 0;
       }
 
-      /*FIN handle*/   
-      /* -> FIN*/
-      /*<- FIN + ACK*/
-      /*-> ACK -> teardown server*/
-      state->fin_received = true;                                   
-      state->tx_ackno = seqno_received + 1;
+      /* Xu li ACK */
+      if (ackno_received > state->last_ackno) {                     /* ackno nhan duoc > ack cuoi cung nhan duoc truoc do */          
+        state->unacked_len -= (ackno_received - state->last_ackno); /* tinh lai kich thuoc goi tin chua ACK */
+        state->last_ackno = ackno_received;                         /* cap nhat ack cuoi cung nhan duoc, dich sliding window */
+      }                    
 
-      /*Send ACK for piggyback FIN segment*/
-      ctcp_segment_t *ack_segment = calloc(1, sizeof(ctcp_segment_t));
-      ack_segment->seqno = htonl(state->tx_seqno);
-      ack_segment->ackno = htonl(state->tx_ackno);
-      ack_segment->len = htons(sizeof(ctcp_segment_t));
-      ack_segment->window = htons(state->recv_window);
-      ack_segment->flags = htonl(ACK);
-      ack_segment->cksum = 0;
-      ack_segment->cksum = cksum(ack_segment, ntohs(ack_segment->len));
-      conn_send(state->conn, ack_segment, sizeof(ctcp_segment_t));
-      free(ack_segment);
-      if (state->fin_sent && state->fin_received)
-      {
-        state->waiting_close = true;
+        /* duyet list cac segment gui*/
+        if (ll_length(state->ll_window_tx) == 0)                     
+          return;
+        ll_node_t *current_node = ll_front(state->ll_window_tx);
+        ll_node_t *ptr_next;
+        if (current_node == NULL)
+        return;
+        while (current_node != NULL) { 
+          ctcp_segment_node_t *segment_node = (ctcp_segment_node_t*)current_node->object;
+          uint32_t last_byte = ntohl(segment_node->segment.seqno) + ntohs(segment_node->segment.len) - sizeof(ctcp_segment_t);
+          ptr_next = current_node->next;
+
+          /* cap nhat lai trang thai cho cac segment da nhan duoc ack*/
+          if (last_byte <= state->last_ackno) {      /* toan bo cac byte cua segment do da duoc ack*/
+            segment_node->ack_waitting = false;      /* khong cho ack nua, de khong retransmit */
+            if (segment_node->type == 1 )            /* neu segment gui la FIN va nhan duoc FIN + ACK phan hoi */
+            {
+              state->fin_received = true;            /* nhan FIN phan hoi */
+              state->tx_ackno +=1;                   /* tra ACk cho FIN */
+              ctcp_transmit_ack(state);
+
+              /* client*/
+              /* -> FIN : FIN sent*/
+              /* <- FIN + ACK from server*/
+              /* -> ACK -> time_wait -> teardown connection*/
+              if (state->fin_sent && state->fin_received)   
+              {
+                state->waiting_close = true;   /* chuyen qua time_wait*/
+              }
+            }
+
+            /* bo nhung segment da ACK roi ra khoi ll*/
+            ll_remove(state->ll_window_tx, current_node);
+            free(segment_node);
+          }
+          current_node = ptr_next;      
+       }
       }
-    }
-    /*Xu li khi nhan co FIN*/
+
+    /* Xu li goi tin nhan duoc la FIN*/
     else if ((flags_received & FIN) == FIN) {
 
       /*FIN segment handle*/
       fprintf(stderr, "[DEBUG] Received FIN\n");
-      state->fin_received = true;  
-      state->tx_ackno = seqno_received + 1;      
-      /*Output EOF to STDOUT*/
-      conn_output(state->conn, NULL, 0);
+       
+      /* tao node luu segment FIN nhan duoc vao ll nhan*/
+      ctcp_segment_node_t *segment_node;
+      segment_node = calloc(1, sizeof(ctcp_segment_node_t));
+      segment_node->segment = *segment;
+      segment_node->type = 1;
 
-      /*Send piggybacked ACK + FIN for FIN segment*/
-      /*EOF day ra STDIN se tu xu li o ctcp_read()*/
-      ctcp_segment_t *ack_segment = calloc(1, sizeof(ctcp_segment_t));
-      ack_segment->seqno = htonl(state->tx_seqno);
-      ack_segment->ackno = htonl(state->tx_ackno);
-      ack_segment->len = htons((uint16_t)sizeof(ctcp_segment_t));
-      ack_segment->flags = htonl(ACK | FIN);
-      ack_segment->window = htons(state->recv_window);
-      ack_segment->cksum = 0;
-      ack_segment->cksum = cksum(ack_segment, ntohs(ack_segment->len));
-      state->fin_sent = true;
-      conn_send(state->conn, ack_segment, sizeof(ctcp_segment_t));
-      free(ack_segment);
-      fprintf(stderr, "[DEBUG] Sending piggyback ACK for FIN\n");
+      ll_add(state->ll_window_rx, segment_node);
+
+      state->fin_received = true;                 /* cap nhat trang thai da nhan FIN */
+      state->tx_ackno = seqno_received + 1;       /* tang ack can tra */
+
+      ctcp_output(state);                          /* xuat ra STDOUT */
+
+
+      /* Tao piggybacked ACK + FIN for FIN segment */
+      ctcp_segment_node_t *segment_piggyback;
+      segment_piggyback = calloc(1, sizeof(ctcp_segment_node_t));
+      segment_piggyback->segment.seqno = htonl(state->tx_seqno);
+      segment_piggyback->segment.len = htons(sizeof(ctcp_segment_t));
+      segment_piggyback->segment.flags = htonl(FIN | ACK);
+      segment_piggyback->segment.window = htons(state->recv_window);
+      segment_piggyback->segment.cksum = 0;
+      segment_piggyback->type = 3;
+      segment_piggyback->ack_waitting = false;
+      segment_piggyback->retransmit_count = 0;
+      segment_piggyback->segment_rt_timeout = state->rt_timeout;
+
+      /* Storage the ACK + FIN segment vao linklist segment */
+      ll_add(state->ll_window_tx, segment_piggyback);
+      state->tx_seqno += 1;
+      ctcp_transmit_segment(state);  /* gui cac segment khi sliding window trong*/
     }
-
-    /*nhan duoc segment ACK*/
     else if ((flags_received & ACK) == ACK) {
     fprintf(stderr, "[DEBUG] Received ACK\n");
-
-    /*Last ACK xac nhan cho FIN + ACK*/
-    if (state->fin_sent && state->fin_received) {
-      if (ackno_received == state->tx_seqno) {
-        fprintf(stderr, "[DEBUG] Received ACK for FIN\n");
-        ctcp_destroy(state);                              /*dong ket noi*/
-      }
-    } 
-
-    /*xu li ACK*/
-    if (ackno_received > state->last_ackno) {
-        state->unacked_len -= (ackno_received - state->last_ackno);
-        state->last_ackno = ackno_received;
-
-        fprintf(stderr, "[DEBUG] tx_seqno: %u, last_ackno: %u\n", state->tx_seqno, state->last_ackno);
-        fprintf(stderr, "[DEBUG] Received ACK\n");
-
-        if (state->tx_seqno == state->last_ackno) {
-            state->rx_ackno = state->last_ackno;
-            state->ack_waitting = false;
-        
-        /*remove segment da luu truoc do khi du ACK*/
-        ll_node_t *node = ll_front(state->segments);  
-        if (node != NULL) {
-           free(node->object);          // giải phóng segment đã gửi
-           ll_remove(state->segments, node);
-        }
-        }
-
-        
-    }
-
-    /*segment toi la data*/
-    free(segment_received);
-    }
     if (len_received > sizeof(ctcp_segment_t)) {
+        fprintf(stderr, "[DEBUG] Received data\n");
 
-      /*kiem tra bo dem stdout*/
-      state->space_available = conn_bufspace(state->conn);
-      if (state->space_available < (len_received - sizeof(ctcp_segment_t)))
-      {
-        fprintf(stderr, "[DEBUG] No space STDOUT available\n");
-        return;  /*drop neu stdout khong du cho trong*/
-      }
-
-
-      /*Xu li Duplicate segment, discard it*/
-      if (seqno_received < state->rx_seqno) {
-        
+        /* Duplicate goi tin*/
+        if (seqno_received < state->rx_seqno) {
         fprintf(stderr, "[DEBUG] Duplicate segment received, discarding\n");
-
         /*chi phan hoi ACK, drop goi tin*/
-        ctcp_segment_t *ack_segment = calloc(1, sizeof(ctcp_segment_t));
-        ack_segment->seqno = htonl(state->tx_seqno);
-        ack_segment->ackno = htonl(state->tx_ackno);
-        ack_segment->len = htons((uint16_t)sizeof(ctcp_segment_t));
-        ack_segment->flags = htonl(ACK);
-        ack_segment->window = htons(state->recv_window);
-        ack_segment->cksum = 0;
-        ack_segment->cksum = cksum(ack_segment, ntohs(ack_segment->len));
-        conn_send(state->conn, ack_segment, sizeof(ctcp_segment_t));
-      }
-      else
-      {
-      /*Output data to STDOUT*/
-      conn_output(state->conn, data_received, len_received - sizeof(ctcp_segment_t));
-      fprintf(stderr, "[DEBUG] STDOUT OK\n");
-      state->tx_ackno = state->tx_ackno + len_received - sizeof(ctcp_segment_t);
-      state->rx_seqno = state->rx_seqno + len_received - sizeof(ctcp_segment_t);
+        ctcp_transmit_ack(state);
+        }
+        else
+        {
+          /* Data binh thuong */
+          /* Handle data nhan */
+          state->tx_ackno = state->tx_ackno + len_received - sizeof(ctcp_segment_t); /* tang so byte cACK can phan hoi*/
+          state->rx_seqno = state->rx_seqno + len_received - sizeof(ctcp_segment_t); /* luu lai seqno cua goi tin da nhan duoc*/
 
-      /*Gui lai phan hoi ACK*/
-      fprintf(stderr, "[DEBUG] Sending ACK for data\n");
-      ctcp_segment_t *ack_segment = calloc(1, sizeof(ctcp_segment_t));
-      ack_segment->seqno = htonl(state->tx_seqno);
-      ack_segment->ackno = htonl(state->tx_ackno);
-      ack_segment->len = htons((uint16_t)sizeof(ctcp_segment_t));
-      ack_segment->flags = htonl(ACK);
-      ack_segment->window = htons(conn_bufspace(state->conn));
-      ack_segment->cksum = 0;
-      ack_segment->cksum = cksum(ack_segment, ntohs(ack_segment->len));
+          /* tao node luu lai segment vao ll nhan*/
+          ctcp_segment_node_t *segment_node;
+          segment_node = calloc(1, sizeof(ctcp_segment_node_t) + len_received - sizeof(ctcp_segment_t));
+          segment_node->segment = *segment;
+          memcpy(segment_node->segment.data, data_received, ntohs(segment_node->segment.len) - sizeof(ctcp_segment_t));
+          segment_node->type = 0;
+          ll_add(state->ll_window_rx, segment_node);
 
-      conn_send(state->conn, ack_segment, sizeof(ctcp_segment_t));
-      free(ack_segment);
+          /* Gui ra STDOUT */
+          ctcp_output(state);
+
+          /*Gui lai phan hoi ACK*/
+          ctcp_transmit_ack(state);
+        }
       }
 
+
+    /* handle ACK received*/
+    if (ackno_received > state->last_ackno) {                       /*ackno nhan duoc > ack cuoi cung nhan duoc truoc do*/          
+        state->unacked_len -= (ackno_received - state->last_ackno); /*tinh lai kich thuoc goi tin chua ACK*/
+        state->last_ackno = ackno_received;                         /*cap nhat ack cuoi cung nhan duoc*/
+      }                    
+        ll_node_t *current_node = ll_front(state->ll_window_tx);
+        ll_node_t *ptr_next;
+        if (current_node == NULL)
+        return;
+
+        /* duyet cac segment trong ll gui*/
+        while (current_node != NULL) {
+          ctcp_segment_node_t *segment_node = (ctcp_segment_node_t*)current_node->object;
+          uint32_t last_byte = ntohl(segment_node->segment.seqno) + ntohs(segment_node->segment.len) - sizeof(ctcp_segment_t);
+          ptr_next = current_node->next;
+
+
+          if (last_byte <= state->last_ackno) {                      /* segment nhan du byte ACk chua */
+            segment_node->ack_waitting = false;                      /* nhan ACK roi thi khong cho nua */
+            if (segment_node->type == 3) {                           /* neu la ACk cho piggyback ACK + FIN cua serrver*/
+              if (state->fin_sent && state->fin_received) {
+                if (ackno_received == state->tx_seqno) {             /* da nhan du va truyen het du lieu*/
+                  fprintf(stderr, "[DEBUG] Received ACK for FIN + ACK\n");
+                  ctcp_destroy(state);                                        /*dong ket noi server*/
+                }
+              }                             
+            }
+
+            ll_remove(state->ll_window_tx, current_node);            /* remove cac segment da nhan ack khoi ll */
+            free(segment_node);
+          }
+          current_node = ptr_next; 
+        }
       }
-      
-    }
+}
 }
 
-void ctcp_output(ctcp_state_t *state) {
+void ctcp_output(ctcp_state_t *state)  {
   /* FIXME */
-  /*chi can khi lab2*/
+
+  ll_node_t *current_node = ll_front(state->ll_window_rx);
+  ll_node_t *ptr_next;
+  if (current_node == NULL)
+    return;
+  while (current_node != NULL) {   /* duyet cac segment duoc dua vao ll nhan*/
+    ctcp_segment_node_t *segment_node = (ctcp_segment_node_t *) current_node->object;
+    ptr_next = current_node->next;
+
+    /*neu no la mot segment FIN*/
+    if (segment_node->type == 1) {
+      conn_output(state->conn, segment_node->segment.data, 0); /* EOF to STDOUT */
+    }
+
+    /* segmen chua data*/
+    else {    
+
+      /* neu qua kich thuoc STDOUT trong return*/
+      if ((ntohs(segment_node->segment.len) - sizeof(ctcp_segment_t )) > conn_bufspace(state->conn)) {
+        return;
+      }
+      
+      /* output ra STDOUT*/
+      conn_output(state->conn, segment_node->segment.data,ntohs(segment_node->segment.len) - sizeof(ctcp_segment_t));
+      fprintf(stderr, "[DEBUG] STDOUT OK\n");
+    }
+
+    /* remove segment da doc*/
+    ll_remove(state->ll_window_rx, current_node);
+    current_node = ptr_next;
+    
+  }
 }
 
 void ctcp_timer() {
   /*goi theo timer*/
   /* FIXME */
-  static int count_timer = 0;
-  static int count_timedown = 0;
   ctcp_state_t *state = state_list;
-
-
+  if (state ==  NULL)
+		return;
   while (state) {
+    ctcp_transmit_segment(state);   /* moi lan timer goi gui segment de xu li segment chua gui va timeout cac segment neu co*/
+    
 
-  if (state->ack_waitting)   /*chi khi doi timeout*/
-  {
-  ll_node_t *node = ll_front(state->segments);
-  ctcp_segment_t *segment = node->object; 
-  if (segment) {
-  if ((current_time() - state->last_time_send>= state->rt_timeout)) { /*qua thoi gian timeout*/
-    fprintf(stderr, "[DEBUG] Timer expired, retransmitting segment\n");
-    /*Retransmit the first unacknowledged segment*/
-      if (count_timer < MAX_RETRANSMIT) {           /*retransmit toi da 5 lan*/
-        conn_send(state->conn, segment, ntohs(segment->len));
-        count_timer++;
-        state->rt_timeout = state->rt_timeout * 2; /*gap doi timeout moi lan truyen lai*/
-        state->last_time_send = current_time();
-      }
-      else {         /*qua luot retransmit dong ket noi*/
-        fprintf(stderr, "[DEBUG] Retransmission limit reached, destroying connection\n");
-        ctcp_destroy(state);
-        return;
-      }
-    }
-  }
-  }
+  /* neu time_wait khi FIN handshake o client cho dong ket noi*/
   if (state->waiting_close)
   {
-    if (count_timedown < 10) {           /*cho teardown*/
-        count_timedown++;
+    if (state->count_timedown < ((MAX_SEGMENT_LIFE_TIME*2) / state->timer)) {           /*cho teardown*/
+        state->count_timedown++;
       }
-      else {         /*qua luot retransmit dong ket noi*/
+      else {                                                                     /* het thoi gian cho teardown*/
         ctcp_destroy(state);
         return;
       }
@@ -498,3 +699,4 @@ void ctcp_timer() {
   state = state->next;
 }
 }
+
